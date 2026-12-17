@@ -351,7 +351,7 @@ struct N64 {
 	// N64_HLE_TIMING=short: high-level graphics tasks take the time of the RDP words they send, less
 	// than the microcode's own (some games then draw more frames than on the console).
 	bool hleShortTasks;
-	// N64_ACCURACY=fle (Fastest): HLE with shortcuts for speed that lose exactness (the recompiler's
+	// N64_ACCURACY=fle (Turbo): HLE with shortcuts for speed that lose exactness (the recompiler's
 	// cycles per block, no load interlocks, address checks or FPU result fix-ups; triangles' edges only
 	// to the RDP with the GL renderer).
 	bool fle;
@@ -390,7 +390,8 @@ struct N64 {
 	int accuracy;
 	bool compat;
 	// mle and hle behave like the emulators hacks were made on where retail games can't tell: PI DMA
-	// copies between the exact addresses (odd ones too), and a blanked VI window shows the picture.
+	// copies between the exact addresses (odd ones too), and a blanked VI window shows the picture
+	// until the game sets a window of its own.
 	bool emulatorLike;
 	// HLE accuracy puts speed first: the host's FPU arithmetic, and no cache tags or data.
 	bool fast;
@@ -399,6 +400,8 @@ struct N64 {
 	bool rspPlainTiming;
 	// The RSP is being caught up: its own accesses to the shared registers must not catch it up again.
 	bool catchingUp;
+	// The game has set a VI window of its own, so an empty one now means the screen is blanked.
+	bool viWindowShown;
 	// The RSP on its own thread (rspthread.c), or none; it is caught up a window at a time, from when
 	// the CPU reaches rspWindowAt.
 	struct RspThread* rspThread;

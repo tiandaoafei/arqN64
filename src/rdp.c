@@ -270,17 +270,20 @@ static inline __attribute__((always_inline)) struct Color tlutColor(struct RDP* 
 // What a tile's texels are, from its size and format and the TLUT modes: each kind has its own
 // sampler, so the fetches inside one don't test them again.
 enum TexelKind {
-	TK_I4, TK_IA4, TK_CI4, TK_CI4_IA, TK_I8, TK_IA8, TK_CI8, TK_CI8_IA,
+	TK_I4, TK_IA4, TK_CI4, TK_CI4_IA, TK_CI4_RAW, TK_I8, TK_IA8, TK_CI8, TK_CI8_IA,
 	TK_YUV16, TK_IA16, TK_CI16, TK_CI16_IA, TK_RGBA16, TK_RGBA32,
 };
 
+// Only the TLUT mode sends texels through the palette: color-indexed ones without it are their index in
+// all four channels (4-bit ones with the tile's palette number above), which a game drawing a shadow
+// into an 8-bit image and blending with it as an alpha mask depends on.
 static enum TexelKind texelKind(const struct RDP* r, const struct Tile* t) {
 	bool tlut = (r->otherModes >> 47) & 1, ia = (r->otherModes >> 46) & 1;
 	switch (t->size) {
 	case 0:
-		return t->format == 2 || tlut ? (ia ? TK_CI4_IA : TK_CI4) : t->format == 3 ? TK_IA4 : TK_I4;
+		return tlut ? (ia ? TK_CI4_IA : TK_CI4) : t->format == 2 ? TK_CI4_RAW : t->format == 3 ? TK_IA4 : TK_I4;
 	case 1:
-		return t->format == 2 || tlut ? (ia ? TK_CI8_IA : TK_CI8) : t->format == 3 ? TK_IA8 : TK_I8;
+		return tlut ? (ia ? TK_CI8_IA : TK_CI8) : t->format == 3 ? TK_IA8 : TK_I8;
 	case 2:
 		return t->format == 1 ? TK_YUV16 : t->format == 3 ? TK_IA16 : tlut ? (ia ? TK_CI16_IA : TK_CI16) : TK_RGBA16;
 	}
@@ -291,11 +294,15 @@ static inline __attribute__((always_inline)) struct Color texel(struct RDP* r, c
 	uint32_t base = t->tmem * 8 + tt * t->line * 8;
 	uint32_t swap = tt & 1 ? 4 : 0;
 	switch (kind) {
-	case TK_I4: case TK_IA4: case TK_CI4: case TK_CI4_IA: {
+	case TK_I4: case TK_IA4: case TK_CI4: case TK_CI4_IA: case TK_CI4_RAW: {
 		uint32_t a = (base + (s >> 1)) ^ swap;
 		int v = s & 1 ? tmemByte(r, a) & 15 : tmemByte(r, a) >> 4;
 		if (kind == TK_CI4 || kind == TK_CI4_IA) {
 			return tlutColor(r, t->palette << 4 | v, kind == TK_CI4_IA);
+		}
+		if (kind == TK_CI4_RAW) {
+			int i = t->palette << 4 | v;
+			return (struct Color) { i, i, i, i };
 		}
 		if (kind == TK_IA4) {
 			int i = (v >> 1) << 5 | (v >> 1) << 2 | (v >> 2);
@@ -438,7 +445,7 @@ static void sample(struct RDP* r, int tileIndex, int s, int t, bool filter, stru
 	bool bilerp = filter && ((r->otherModes >> 52) & 3) < 2;
 	switch (texelKind(r, tile)) {
 #define SAMPLE_AS(kind) case kind: *out = sampleAs(r, tile, s, t, bilerp, kind); return;
-	SAMPLE_AS(TK_I4) SAMPLE_AS(TK_IA4) SAMPLE_AS(TK_CI4) SAMPLE_AS(TK_CI4_IA) SAMPLE_AS(TK_I8) SAMPLE_AS(TK_IA8)
+	SAMPLE_AS(TK_I4) SAMPLE_AS(TK_IA4) SAMPLE_AS(TK_CI4) SAMPLE_AS(TK_CI4_IA) SAMPLE_AS(TK_CI4_RAW) SAMPLE_AS(TK_I8) SAMPLE_AS(TK_IA8)
 	SAMPLE_AS(TK_CI8) SAMPLE_AS(TK_CI8_IA) SAMPLE_AS(TK_YUV16) SAMPLE_AS(TK_IA16) SAMPLE_AS(TK_CI16) SAMPLE_AS(TK_CI16_IA)
 	SAMPLE_AS(TK_RGBA16)
 #undef SAMPLE_AS
@@ -507,6 +514,7 @@ void rdpTileImage(struct RDP* r, int tileIndex, int w, int h, bool converted, ui
 	case TK_IA4: tileImageKind(r, t, w, h, converted, out, TK_IA4); break;
 	case TK_CI4: tileImageKind(r, t, w, h, converted, out, TK_CI4); break;
 	case TK_CI4_IA: tileImageKind(r, t, w, h, converted, out, TK_CI4_IA); break;
+	case TK_CI4_RAW: tileImageKind(r, t, w, h, converted, out, TK_CI4_RAW); break;
 	case TK_I8: tileImageKind(r, t, w, h, converted, out, TK_I8); break;
 	case TK_IA8: tileImageKind(r, t, w, h, converted, out, TK_IA8); break;
 	case TK_CI8: tileImageKind(r, t, w, h, converted, out, TK_CI8); break;
@@ -1288,7 +1296,7 @@ static void textureRect(struct N64* n, struct RDP* r, uint64_t w0, uint64_t w1, 
 	if (cycleType == 2 && !lastOnly) {
 		switch (texelKind(r, &r->tile[tile & 7])) {
 #define COPY_AS(kind) case kind: copyRect(n, r, tile, s0, t0, dsdx, dtdy, flip, cx0, cy0, x0, y0, x1, y1, kind); return;
-		COPY_AS(TK_I4) COPY_AS(TK_IA4) COPY_AS(TK_CI4) COPY_AS(TK_CI4_IA) COPY_AS(TK_I8) COPY_AS(TK_IA8) COPY_AS(TK_CI8)
+		COPY_AS(TK_I4) COPY_AS(TK_IA4) COPY_AS(TK_CI4) COPY_AS(TK_CI4_IA) COPY_AS(TK_CI4_RAW) COPY_AS(TK_I8) COPY_AS(TK_IA8) COPY_AS(TK_CI8)
 		COPY_AS(TK_CI8_IA) COPY_AS(TK_YUV16) COPY_AS(TK_IA16) COPY_AS(TK_CI16) COPY_AS(TK_CI16_IA) COPY_AS(TK_RGBA16)
 #undef COPY_AS
 		default:
@@ -1548,6 +1556,13 @@ static struct Attributes attributes(const uint64_t* w, int op) {
 		a.v[7] = fix(w[idx], 32), a.dx[7] = fix(w[idx], 0), a.de[7] = fix(w[idx + 1], 32), a.dy[7] = fix(w[idx + 1], 0);
 	}
 	return a;
+}
+
+void rdpTriangleDepth(const uint64_t* w, int op, int32_t out[4]) {
+	struct Attributes a = attributes(w, op);
+	struct Edges e = edges(w);
+	out[0] = (int32_t) ((uint32_t) a.v[7] - (uint32_t) (e.yh >> 2) * (uint32_t) a.de[7]);
+	out[1] = a.de[7], out[2] = a.dx[7], out[3] = a.dy[7];
 }
 
 // The attributes on scanline y at pixel *baseX: stepped down the major edge a line at a time, then
@@ -3751,23 +3766,30 @@ bool rdpGpuHires(struct N64* n, uint32_t origin, int stride, bool wide, int rows
 	struct Gpu* g = n->rdp && n->rdp->gpu ? n->rdp->gpu : NULL;
 	int const size = wide ? 3 : 2;
 	uint32_t const bytes = wide ? 4 : 2;
+	// The picture is in the image starting nearest below origin. Games keep their color images back
+	// to back, so one before it also reaches origin within its rows, where it never drew.
+	int best = -1, top = 0, left = 0;
 	for (int i = 0; g && g->hiScale > 1 && i < GPU_HI_IMAGES; ++i) {
 		struct GpuHi* h = &g->hi[i];
-		if (!h->used || h->width != stride || h->size != size || origin < h->addr || (origin - h->addr) % bytes) {
+		if (!h->used || h->width != stride || h->size != size || origin < h->addr || (origin - h->addr) % bytes ||
+		    (best >= 0 && h->addr <= g->hi[best].addr)) {
 			continue;
 		}
 		uint32_t const offset = (origin - h->addr) / bytes;
-		int const top = (int) (offset / (uint32_t) stride), left = (int) (offset % (uint32_t) stride);
-		if (top + rows > GPU_HI_ROWS) {
+		int const row = (int) (offset / (uint32_t) stride);
+		if (row + rows > GPU_HI_ROWS) {
 			continue;
 		}
-		gpuUse(n);
-		hiRefresh(n, g, h);
-		*base = (int) (hiSlot(g) * (size_t) i);
-		*x = left * g->hiScale, *y = top * g->hiScale;
-		return true;
+		best = i, top = row, left = (int) (offset % (uint32_t) stride);
 	}
-	return false;
+	if (best < 0) {
+		return false;
+	}
+	gpuUse(n);
+	hiRefresh(n, g, &g->hi[best]);
+	*base = (int) (hiSlot(g) * (size_t) best);
+	*x = left * g->hiScale, *y = top * g->hiScale;
+	return true;
 }
 
 // Returns the GPU RDP's buffers, with its copy of RDRAM [addr, addr + len) and those bytes' hidden bits
@@ -4019,6 +4041,15 @@ float rdpDepthAt(struct N64* n, struct RDP* r, int x, int y) {
 float rdpDepthIn(struct N64* n, uint32_t zAddr, uint32_t width, int x, int y) {
 	uint32_t a = (zAddr + ((uint32_t) y * width + (uint32_t) x) * 2) & (RDRAM_SIZE - 2);
 	return (float) zDecompress((uint16_t) (n->rdram[a] << 8 | n->rdram[a + 1])) / 0x3FFFF;
+}
+
+uint16_t rdpDepthCompress(int z) {
+	return zCompress(z < 0 ? 0 : z > 0x3FFFF ? 0x3FFFF : z);
+}
+
+uint32_t rdpDepthWord(struct N64* n, uint32_t zAddr, uint32_t width, int x, int y) {
+	uint32_t a = (zAddr + ((uint32_t) y * width + (uint32_t) x) * 2) & (RDRAM_SIZE - 2);
+	return (uint32_t) (n->rdram[a] << 8 | n->rdram[a + 1]) | (uint32_t) (n->hidden[a >> 1] & 3) << 16;
 }
 
 // Creates the GPU RDP or GPU renderer if it's wanted and doesn't exist yet. Their programs and pipelines

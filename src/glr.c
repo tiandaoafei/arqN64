@@ -11,12 +11,14 @@
 #include "blit.frag.h"
 #include "blit.vert.h"
 #include "depth.frag.h"
+#include "depthread.frag.h"
 #include "depth_draw.frag.h"
 #include "draw.frag.h"
 #include "draw.vert.h"
 #include "mark_draw.vert.h"
 #include "fetch_depth_draw.frag.h"
 #include "fetch_draw.frag.h"
+#include "fetch_words_draw.frag.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -33,11 +35,15 @@
 
 // LEVELS: the tiles a primitive's texels can come from (the level of detail picks up to eight), each
 // at its own binding. PROGRAMS: how many combine-mode keys are kept (gfx keeps their pipelines).
-enum { LEVELS = 8, TARGETS = 8, TARGET_ROWS = 480, PROGRAMS = 1024, TEXTURES = 1024, TEXTURE_BUCKETS = 2048, BATCH_VERTICES = 1 << 16, VERTEX_FLOATS = 19 };
+enum { LEVELS = 8, TARGETS = 8, TARGET_ROWS = 480, PROGRAMS = 1024, TEXTURES = 1024, TEXTURE_BUCKETS = 2048, BATCH_VERTICES = 1 << 16, VERTEX_FLOATS = 24 };
 
-// The combiner's bindings (draw.frag). The tiles' textures are 0 to 7, followed by its uniforms and the
-// image it reads with FETCH.
-enum { BIND_UNIFORMS = 8, BIND_TARGET = 10 };
+// Depth is cleared to the float just below 1, which is still farther than anything the RDP draws. Turnip
+// only fast-clears its LRZ for 0 and 1, and that fast clear can leave stale blocks that hide geometry.
+static const float DEPTH_CLEARED = 0x1.fffffep-1f;
+
+// The combiner's bindings (draw.frag). The tiles' textures are 0 to 7, followed by its uniforms, the
+// image it reads with FETCH and the depth words it reads with WORDS.
+enum { BIND_UNIFORMS = 8, BIND_TARGET = 10, BIND_WORDS = 11 };
 
 // A color image the GPU draws into. It tracks its texture, whether the texture holds RDRAM's pixels, and
 // the rows drawn since they last went back.
@@ -125,7 +131,8 @@ struct DrawState {
 	// The image's pixels read (image read, or memory in the blender).
 	bool readsImage;
 	int blendB;
-	// Memory as P: 1 with a per-pixel A, 2 with a constant one (blendConstant).
+	// Memory as P: 1 with a per-pixel A, 2 with a constant one (blendConstant), 3 as M too with B 1 - A,
+	// which keeps the image as it is (memory times A plus memory times 1 - A).
 	int memoryFirst;
 	float blendConstant;
 	// The scissor's left and right for the coverage (DrawUniforms.cover).
@@ -147,6 +154,8 @@ struct DrawUniforms {
 	int32_t cover[4];
 };
 
+enum { DEPTH_BACK_OFF, DEPTH_BACK_FAST, DEPTH_BACK_EXACT };
+
 struct Glr {
 	// The device the host gave us, and the host itself.
 	GfxDevice* device;
@@ -162,6 +171,11 @@ struct Glr {
 	GfxTexture* depth;
 	uint32_t depthWidth;
 	int depthRows;
+	// The depth image's words as the RDP keeps them (rdpDepthWord), the same size as the depth. With the
+	// coverage model at the native scale the targets' passes draw into them as a second target, and
+	// draw.frag tests and writes depth the RDP's way there, not with the GPU's depth (depthWords).
+	GfxTexture* words;
+	bool depthWords;
 	// The target whose pass is open (being drawn into, with the depth), or NULL.
 	struct Target* pass;
 	// The target giving rows back for a read while it keeps them (glrTouched): its own write to
@@ -177,12 +191,22 @@ struct Glr {
 	// zTexture is the texture the depth is uploaded through.
 	bool zPending, zMark;
 	uint32_t zAddr, zWidth, zBytes, zLo, zHi;
+	// RDRAM's depth image holds the depth words as the GPU last drew them (depthToRdram), until the GPU
+	// draws depth again.
+	bool zBack;
+	// What the RDP's decals into 8-bit images compare with when the GPU holds the depth (N64_GL_DEPTH_BACK):
+	// the GPU's depth copied back (DEPTH_BACK_EXACT), no depth (DEPTH_BACK_FAST), or RDRAM's as it is.
+	int depthBack;
 	// The depth images draws last read or wrote depth in, the width they did at and the field they
 	// last did: drawing into another is drawing color.
 	uint32_t zUsed[4], zUsedWidth[4];
 	uint64_t zUsedField[4];
 	int zRows;
 	GfxTexture* zTexture;
+	// For depthToRdram without the depth words: a copy of the depth that can be sampled, and the RDP's
+	// 18 bits read from it at the native scale (depthread.frag), with their sizes.
+	GfxTexture *zCopy, *zRead;
+	int zCopyWidth, zCopyHeight, zReadWidth, zReadHeight;
 	int zTextureWidth, zTextureHeight;
 	// A program read COMBINED where it is the previous pixel's: from then on each primitive's last
 	// pixel is combined in software for the next (rdpLastCombined).
@@ -200,11 +224,11 @@ struct Glr {
 	// and left edges. This covers the cracks between triangles that the RDP's coverage fills
 	// (sealOutline).
 	float seal;
-	// The programs. draw holds the combiner (draw.frag) built plain, with DEPTH, with FETCH and with
-	// both. blit does the passes over a target (blit.frag), mark draws the coverage mark (draw.vert with
-	// blit.frag's mark), and depthProgram loads the depth from RDRAM (depth.frag).
-	GfxProgram* draw[4];
-	GfxProgram *blit, *mark, *depthProgram;
+	// The programs. draw holds the combiner (draw.frag) built plain, with DEPTH, with FETCH, with both, and
+	// with FETCH and WORDS. blit does the passes over a target (blit.frag), mark draws the coverage mark
+	// (draw.vert with blit.frag's mark), and depthProgram loads the depth from RDRAM (depth.frag).
+	GfxProgram* draw[5];
+	GfxProgram *blit, *mark, *depthProgram, *depthRead;
 	struct Program programs[PROGRAMS];
 	int programCount;
 	// draw.frag's VARIANT (the filter, Shader Accuracy Fast, FLE), shared by every key.
@@ -265,6 +289,9 @@ struct Glr {
 	// the depth slope of the last triangle, which the RDP's rectangles keep.
 	int32_t edge[8];
 	int lastDz;
+	// The primitive's depth for draw.frag's WORDS (rdpTriangleDepth, or a rectangle's), and its slope.
+	int32_t depthAt[4];
+	int dz;
 	// The HLE's corners for triangles it has sent and the RDP hasn't reached yet (a ring).
 	struct GlrCorners* queue;
 	uint32_t queueRead, queueWrite;
@@ -308,7 +335,7 @@ static void endPass(struct Glr* g) {
 static void depthCleared(struct Glr* g) {
 	if (g->depthClear) {
 		g->depthClear = false;
-		gfxClearTexture(g->device, g->depth, (const float[4]) { 1.0f, 0, 0, 0 });
+		gfxClearTexture(g->device, g->depth, (const float[4]) { DEPTH_CLEARED, 0, 0, 0 });
 	}
 }
 
@@ -326,8 +353,11 @@ static void passInto(struct Glr* g, struct Target* t) {
 		depthCleared(g);
 	}
 	g->depthClear = false;
-	struct GfxPass const pass = { .colors = { { t->texture, GFX_LOAD, false, { 0 } } }, .depth = { g->depth, clear ? GFX_CLEAR : GFX_LOAD, false, { 1.0f, 0 } },
-		                          .fetch = g->fetch };
+	struct GfxPass pass = { .colors = { { t->texture, GFX_LOAD, false, { 0 } } }, .depth = { g->depth, clear ? GFX_CLEAR : GFX_LOAD, false, { DEPTH_CLEARED, 0 } },
+		                    .fetch = g->fetch };
+	if (g->depthWords) {
+		pass.colors[1] = (struct GfxTarget) { g->words, GFX_LOAD, false, { 0 } };
+	}
 	gfxBeginPass(g->device, &pass);
 	gfxViewport(g->device, 0, 0, (float) (t->width * (uint32_t) t->scale), (float) (TARGET_ROWS * t->scale));
 	g->pass = t;
@@ -389,10 +419,11 @@ enum {
 // The coverage model's modes, from bit 4 of ProgramKey.flags and of draw.frag's FLAGS. CVG_ON turns it on
 // (with FETCH the image's alpha keeps the coverage). CVG_MASK takes a triangle's samples from its edges,
 // while a rectangle covers all eight. The rest are antialiasing, cvg_dest (2 bits), color on coverage,
-// image read, force blend, coverage times alpha and alpha as coverage.
+// image read, force blend, coverage times alpha and alpha as coverage. With the depth words come depth
+// compare, depth update and the depth mode (2 bits).
 enum {
 	CVG_ON = 1 << 4, CVG_MASK = 2 << 4, CVG_AA = 4 << 4, CVG_DEST = 8 << 4, CVG_COLOR_ON = 32 << 4, CVG_IMAGE_READ = 64 << 4, CVG_FORCE_BLEND = 128 << 4,
-	CVG_TIMES_ALPHA = 256 << 4, CVG_ALPHA = 512 << 4,
+	CVG_TIMES_ALPHA = 256 << 4, CVG_ALPHA = 512 << 4, CVG_Z_COMPARE = 1024 << 4, CVG_Z_UPDATE = 2048 << 4, CVG_Z_MODE = 4096 << 4,
 };
 
 // Whether the cycle the RDP runs first (the second-cycle equation in one-cycle mode) reads COMBINED,
@@ -417,19 +448,23 @@ static int lodLevels(int maxLevel, bool detail) {
 // Picks draw.frag's build for a key's modes: with DEPTH if it writes the primitive's depth (and for the
 // program for any key, which can), and with FETCH if the shader blends.
 static GfxProgram* drawProgram(struct Glr* g, uint32_t modes, bool any) {
+	if (g->depthWords) {
+		return g->draw[4];
+	}
 	return g->draw[(g->fetch ? 2 : 0) | (any || (modes & MODE_PRIM_DEPTH) ? 1 : 0)];
 }
 
 // The vertex layout (vertex()'s floats): the position, depth and 1/w, then the shade, the texture
-// coordinates, the primitive's number and its edges (coverEdges).
+// coordinates, the primitive's number and depth slope, its edges (coverEdges) and its depth for WORDS.
 static void vertexState(struct GfxState* s) {
 	s->stride = VERTEX_FLOATS * 4;
 	s->attributes[0] = (struct GfxVertexAttribute) { GFX_FLOAT4, 0, 0 };
 	s->attributes[1] = (struct GfxVertexAttribute) { GFX_FLOAT4, 1, 16 };
 	s->attributes[2] = (struct GfxVertexAttribute) { GFX_FLOAT2, 2, 32 };
-	s->attributes[3] = (struct GfxVertexAttribute) { GFX_UINT, 3, 40 };
-	s->attributes[4] = (struct GfxVertexAttribute) { GFX_INT4, 4, 44 };
-	s->attributes[5] = (struct GfxVertexAttribute) { GFX_INT4, 5, 60 };
+	s->attributes[3] = (struct GfxVertexAttribute) { GFX_UINT2, 3, 40 };
+	s->attributes[4] = (struct GfxVertexAttribute) { GFX_INT4, 4, 48 };
+	s->attributes[5] = (struct GfxVertexAttribute) { GFX_INT4, 5, 64 };
+	s->attributes[6] = (struct GfxVertexAttribute) { GFX_INT4, 6, 80 };
 }
 
 // Whether a key's blender in the shader (with FETCH) reads the image's pixel, that is, uses memory as P
@@ -438,16 +473,31 @@ static void vertexState(struct GfxState* s) {
 // primitive wait for the ones it overlaps. On Turnip at 2x, a 1998 action adventure ran much slower
 // that way than without fetch.
 // With the coverage model, image read reads the image's coverage, and memory is read as M where an
-// antialiased edge blends or color on coverage writes it.
+// antialiased edge blends or color on coverage writes it. A depth compare reads the depth words.
 static bool readsMemory(uint32_t modes, uint32_t flags) {
 	int const cycleType = (int) (modes & MODE_CYCLE), first = (int) (modes >> 8) & 0xFF, last = (int) (modes >> 16) & 0xFF;
 	bool const blends = (modes & (MODE_BLEND | MODE_BLEND_COLOR | MODE_BLEND_MEMORY_FIRST)) || (flags & (CVG_AA | CVG_COLOR_ON));
 	return cycleType < 2 && ((cycleType == 1 && ((first & 3) == 1 || ((first >> 4) & 3) == 1)) || (last & 3) == 1 || (blends && ((last >> 4) & 3) == 1) ||
-	                         (flags & CVG_IMAGE_READ));
+	                         (flags & (CVG_IMAGE_READ | CVG_Z_COMPARE)));
 }
 
-// The layout the targets' passes draw into, for making pipelines ahead of time.
+// The layout the targets' passes draw into, for making pipelines ahead of time, and the one with the
+// depth words.
 static const struct GfxLayout targetLayout = { { GFX_FORMAT_RGBA8 }, GFX_FORMAT_DEPTH_STENCIL, 1 };
+static const struct GfxLayout wordsLayout = { { GFX_FORMAT_RGBA8, GFX_FORMAT_R32UI }, GFX_FORMAT_DEPTH_STENCIL, 1 };
+
+static const struct GfxLayout* layoutOf(const struct Glr* g) {
+	return g->depthWords ? &wordsLayout : &targetLayout;
+}
+
+// What a draw does with the depth: the GPU's depth test, or with the depth words draw.frag's own. A draw
+// that doesn't write the words leaves them as they are.
+static void depthState(const struct Glr* g, uint32_t flags, struct GfxState* s) {
+	if (g->depthWords && (flags & CVG_ON)) {
+		s->depthTest = s->depthWrite = false;
+	}
+	s->noTargets = g->depthWords && !(flags & CVG_Z_UPDATE) ? 2 : 0;
+}
 
 // The state a key is most likely drawn with (blend as its modes say, depth tested and written), used to
 // make its pipeline ahead of time.
@@ -461,6 +511,7 @@ static void keyState(const struct Glr* g, const struct Program* pr, struct GfxSt
 		s->colorSrc = s->alphaSrc = s->alphaDst = GFX_ONE;
 		s->colorDst = b == 0 ? GFX_ONE_MINUS_SRC_ALPHA : b == 3 ? GFX_ZERO : GFX_ONE;
 	}
+	depthState(g, pr->key.flags, s);
 	memcpy(s->specs, pr->specs, sizeof pr->specs);
 	s->specs[5] = g->variant;
 	s->noFetch = !readsMemory(pr->key.modes, pr->key.flags);
@@ -486,7 +537,7 @@ static struct Program* program(struct Glr* g, struct ProgramKey key) {
 	pr->specs[4] = (uint32_t) readsCombined(key.combine, (int) (key.modes & MODE_CYCLE)) | (key.flags & 3) << 1 | (key.compareNoise ? 8u : 0u) | (key.flags & ~15u);
 	struct GfxState s;
 	keyState(g, pr, &s);
-	gfxPrepare(g->device, drawProgram(g, key.modes, false), &s, &targetLayout);
+	gfxPrepare(g->device, drawProgram(g, key.modes, false), &s, layoutOf(g));
 	if (!g->preloading && g->keysPath[0]) {
 		FILE* f = fopen(g->keysPath, "a");
 		if (f) {
@@ -641,9 +692,22 @@ static void depthSize(struct N64* n, struct Glr* g, uint32_t width, int rows) {
 	uint32_t const w = width > g->depthWidth ? width : g->depthWidth;
 	int const h = rows > g->depthRows ? rows : g->depthRows;
 	GfxTexture* fresh = gfxCreateTexture(g->device, &(struct GfxTextureInfo) { (int) w, h, GFX_FORMAT_DEPTH_STENCIL, GFX_TEXTURE_TARGET, 1 });
-	if (!fresh) {
+	GfxTexture* words = g->depthWords ? gfxCreateTexture(g->device, &(struct GfxTextureInfo) { (int) w, h, GFX_FORMAT_R32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_FETCHED, 1 })
+	                                  : NULL;
+	if (!fresh || (g->depthWords && !words)) {
 		fprintf(stderr, "GPU renderer: no depth of %ux%d: %s\n", w, h, gfxError(g->device));
+		gfxDestroyTexture(g->device, fresh);
+		gfxDestroyTexture(g->device, words);
 		return;
+	}
+	if (words) {
+		// New words read as a cleared depth image until RDRAM's come in.
+		gfxClearTexture(g->device, words, (const float[4]) { 0xFFFC, 0, 0, 0 });
+		if (g->words) {
+			gfxCopyTexture(g->device, words, 0, 0, g->words, 0, 0, (int) g->depthWidth, g->depthRows);
+		}
+		gfxDestroyTexture(g->device, g->words);
+		g->words = words;
 	}
 	if (g->depth) {
 		// Skip the copy if a clear is pending, since that clear is for the new one.
@@ -947,7 +1011,7 @@ static struct Texture* texture(struct N64* n, struct Glr* g, struct RDP* r, int 
 	if (t->size >= 2 && (t->size == 3 || t->format == 1)) {
 		key = hashTmem(key, r->tmem, from | 0x800, len);
 	}
-	if (t->format == 2 || ((r->otherModes >> 47) & 1)) {
+	if ((r->otherModes >> 47) & 1) {
 		key = t->size == 0 ? hashTmem(key, r->tmem, 0x800 + (uint32_t) t->palette * 128, 128) : hashTmem(key, r->tmem, 0x800, 0x800);
 	}
 	*width = w, *height = h;
@@ -1080,7 +1144,7 @@ static void colorOf(const struct Color* c, float* out) {
 static void clearStencil(struct Glr* g) {
 	endPass(g);
 	// The pass covers all of the depth, so it can do the pending depth clear too.
-	struct GfxPass const pass = { .depth = { g->depth, g->depthClear ? GFX_CLEAR : GFX_LOAD, false, { 1.0f, 0 } } };
+	struct GfxPass const pass = { .depth = { g->depth, g->depthClear ? GFX_CLEAR : GFX_LOAD, false, { DEPTH_CLEARED, 0 } } };
 	g->depthClear = false;
 	gfxBeginPass(g->device, &pass);
 	static const float zero[4] = { 0 };
@@ -1146,10 +1210,14 @@ static void flushBatch(struct N64* n, struct Glr* g) {
 		st.colorSrc = st.alphaSrc = st.alphaDst = GFX_ONE;
 		st.colorDst = blend == 4 ? GFX_SRC_ALPHA : blend == 5 ? GFX_CONSTANT_ALPHA : blend == 0 ? GFX_ONE_MINUS_SRC_ALPHA : blend == 3 ? GFX_ZERO : GFX_ONE;
 	}
+	if (blend == 6) {
+		st.colorSrc = st.alphaSrc = GFX_ZERO;
+	}
 	if (blend == 5) {
 		gfxBlendColor(d, (const float[4]) { 0, 0, 0, s->blendConstant });
 	}
 	st.noWrite = s->depthOnly ? 15 : s->coverageSave ? GFX_NO_ALPHA : 0;
+	depthState(g, s->anyFlags[3] << 4, &st);
 	// Use the key's own program once gfx has made its pipeline for this state, and ask for the pipeline
 	// now if it hasn't been asked for. Until then the program for any key draws.
 	GfxProgram* program = NULL;
@@ -1159,8 +1227,8 @@ static void flushBatch(struct N64* n, struct Glr* g) {
 		st.specs[5] = g->variant;
 		st.noFetch = !readsMemory(p->key.modes, p->key.flags);
 		program = drawProgram(g, p->key.modes, false);
-		if (!g->wait && !gfxPrepared(d, program, &st, &targetLayout)) {
-			gfxPrepare(d, program, &st, &targetLayout);
+		if (!g->wait && !gfxPrepared(d, program, &st, layoutOf(g))) {
+			gfxPrepare(d, program, &st, layoutOf(g));
 			program = NULL;
 		}
 	}
@@ -1209,6 +1277,7 @@ static void flushBatch(struct N64* n, struct Glr* g) {
 		// to RDRAM keeping the coverage there.
 		struct GfxState mark = { 0 };
 		vertexState(&mark);
+		mark.noTargets = g->depthWords ? 2 : 0;
 		mark.depthTest = depth != 0, mark.depthCompare = s->depthTest ? GFX_LESS_EQUAL : st.depthCompare;
 		mark.blend = true, mark.colorSrc = GFX_ZERO, mark.colorDst = GFX_ONE, mark.colorOp = GFX_ADD;
 		mark.alphaSrc = mark.alphaDst = GFX_ONE, mark.alphaOp = GFX_MAX;
@@ -1263,7 +1332,11 @@ static bool drawState(struct N64* n, struct Glr* g, struct RDP* r, bool textured
 	s.readsImage = r->imageRead || first[0] == 1 || first[2] == 1 || last[0] == 1 || last[2] == 1;
 	s.blendOn = cycleType < 2 && r->forceBlend && blendMemory;
 	s.blendB = last[3];
-	if (cycleType < 2 && r->forceBlend && memoryFirst) {
+	if (cycleType < 2 && last[0] == 1 && last[2] == 1 && last[3] == 0) {
+		// Memory both ways, blending or not: the pixel stays as it was (a 1996 jet-ski racer's menu
+		// boxes, which only mark coverage, came out black where the GPU blends).
+		s.memoryFirst = 3;
+	} else if (cycleType < 2 && r->forceBlend && memoryFirst) {
 		s.memoryFirst = last[1] == 1 || last[1] == 3 ? 2 : 1;
 		s.blendConstant = last[1] == 1 ? (r->fog.a >> 3) / 32.0f : 0;
 		modes |= MODE_BLEND_MEMORY_FIRST | (s.memoryFirst == 2 ? MODE_BLEND_CONSTANT : 0);
@@ -1296,6 +1369,10 @@ static bool drawState(struct N64* n, struct Glr* g, struct RDP* r, bool textured
 			cover |= (mask ? CVG_MASK : 0) | (r->antialias ? CVG_AA : 0) | (uint32_t) r->cvgDest * CVG_DEST | (r->colorOnCvg ? CVG_COLOR_ON : 0) |
 			         (r->imageRead ? CVG_IMAGE_READ : 0) | (r->forceBlend ? CVG_FORCE_BLEND : 0) | (r->cvgTimesAlpha ? CVG_TIMES_ALPHA : 0) |
 			         (r->cvgAlpha ? CVG_ALPHA : 0);
+			// With the depth words the shader tests and writes depth as the RDP does.
+			if (g->depthWords && r->zAddr) {
+				cover |= (r->zCompare ? CVG_Z_COMPARE | (uint32_t) r->zMode * CVG_Z_MODE : 0) | (r->zUpdate ? CVG_Z_UPDATE : 0);
+			}
 		}
 	} else {
 		// With coverage times alpha and either antialiasing or colour only where the coverage wraps (over
@@ -1362,6 +1439,9 @@ static bool drawState(struct N64* n, struct Glr* g, struct RDP* r, bool textured
 	// Outside decal mode a covered pixel passes only what is in front of it (no second pass over
 	// one's own shadow, a 1998 American football game).
 	s.depthLess = s.depthTest && r->zMode != 3;
+	if (g->depthWords) {
+		s.depthTest = s.depthWrite = s.decal = s.depthLess = false;
+	}
 	if (g->depthImage) {
 		s.depthOnly = s.depthWrite = true;
 		s.depthTest = s.decal = s.depthLess = s.blendOn = false;
@@ -1420,7 +1500,9 @@ static void vertex(struct Glr* g, float x, float y, float z, float invW, const f
 	v[4] = rgba[0], v[5] = rgba[1], v[6] = rgba[2], v[7] = rgba[3];
 	v[8] = s, v[9] = t;
 	memcpy(&v[10], &g->seq, 4);
-	memcpy(&v[11], g->edge, sizeof g->edge);
+	memcpy(&v[11], &g->dz, 4);
+	memcpy(&v[12], g->edge, sizeof g->edge);
+	memcpy(&v[20], g->depthAt, sizeof g->depthAt);
 }
 
 static int32_t signedBits(uint32_t v, int bits) {
@@ -1852,9 +1934,34 @@ static int rawCorners(const struct RDP* r, const uint64_t* w, int op, struct Glr
 	#undef SPLIT
 }
 
+// The same for the depth words, which are at the native scale and so take RDRAM's words as they are.
+static void wordsUpload(struct N64* n, struct Glr* g, int x0, int y0, int x1, int y1) {
+	flushBatch(n, g);
+	depthSize(n, g, (uint32_t) x1, y1);
+	x1 = x1 < (int) g->depthWidth ? x1 : (int) g->depthWidth;
+	y1 = y1 < g->depthRows ? y1 : g->depthRows;
+	int const w = x1 - x0, h = y1 - y0;
+	uint32_t* words = g->words && w > 0 && h > 0 ? malloc((size_t) w * (size_t) h * 4) : NULL;
+	if (!words) {
+		return;
+	}
+	for (int y = 0; y < h; ++y) {
+		for (int x = 0; x < w; ++x) {
+			words[y * w + x] = rdpDepthWord(n, g->zAddr, g->zWidth, x0 + x, y0 + y);
+		}
+	}
+	endPass(g);
+	gfxUploadTexture(g->device, g->words, x0, y0, w, h, words, 0);
+	free(words);
+}
+
 // Uploads pixels x0, y0 up to (not including) x1, y1 of the depth image in RDRAM into the GPU's depth.
 // depth.frag gives each pixel at scale the value of its depth image pixel.
 static void depthUpload(struct N64* n, struct Glr* g, int x0, int y0, int x1, int y1) {
+	if (g->depthWords) {
+		wordsUpload(n, g, x0, y0, x1, y1);
+		return;
+	}
 	int const w = x1 - x0, h = y1 - y0;
 	float* depth = malloc((size_t) w * (size_t) h * sizeof(float));
 	if (!depth) {
@@ -1883,7 +1990,7 @@ static void depthUpload(struct N64* n, struct Glr* g, int x0, int y0, int x1, in
 	gfxUploadTexture(d, g->zTexture, 0, 0, w, h, depth, 0);
 	free(depth);
 	endPass(g);
-	struct GfxPass const pass = { .depth = { g->depth, g->depthClear ? GFX_CLEAR : GFX_LOAD, false, { 1.0f, 0 } } };
+	struct GfxPass const pass = { .depth = { g->depth, g->depthClear ? GFX_CLEAR : GFX_LOAD, false, { DEPTH_CLEARED, 0 } } };
 	g->depthClear = false;
 	gfxBeginPass(d, &pass);
 	struct GfxState s = { 0 };
@@ -1917,7 +2024,7 @@ static void depthFromRdram(struct N64* n, struct Glr* g, struct RDP* r, bool dep
 	}
 	uint32_t const bytes = r->colorWidth * (uint32_t) rows * 2;
 	if (g->zAddr != r->zAddr || !g->zWidth) {
-		g->zAddr = r->zAddr, g->zBytes = bytes, g->zMark = true, g->zPending = false;
+		g->zAddr = r->zAddr, g->zBytes = bytes, g->zMark = true, g->zPending = false, g->zBack = false;
 		depthWritten(g, g->zAddr, g->zAddr + bytes);
 	} else if (bytes > g->zBytes) {
 		g->zBytes = bytes, g->zMark = true;
@@ -1939,6 +2046,13 @@ static void depthFromRdram(struct N64* n, struct Glr* g, struct RDP* r, bool dep
 	g->zPending = false;
 	uint32_t const row = g->zWidth * 2, size = row * (uint32_t) g->zRows;
 	uint32_t const from = g->zLo - g->zAddr, to = g->zHi - g->zAddr < size ? g->zHi - g->zAddr : size;
+	// Rows below this draw's scissor wait for a draw that reaches them: a clear of the whole image
+	// followed first by a draw scissored to the top rows (a 1999 platformer's attract demo, under its
+	// title) left the rest with the last frame's depth.
+	if (g->zHi - g->zAddr > size) {
+		g->zLo = from < size ? g->zAddr + size : g->zLo;
+		g->zPending = true;
+	}
 	if (from >= to) {
 		return;
 	}
@@ -1970,6 +2084,15 @@ static void depthRectangle(struct N64* n, struct Glr* g, struct RDP* r, const ui
 // and into the GPU's depth at the depth it left in the middle.
 static void depthTriangle(struct N64* n, struct Glr* g, struct RDP* r, const uint64_t* w, int op, const struct GlrCorners* q, int count) {
 	rdpDrawSoftware(n, r, w, op);
+	if (g->depthWords) {
+		// The depth words take its rows from RDRAM.
+		int const top = signedBits((uint32_t) w[0] & 0x3FFF, 14) >> 2, bottom = (signedBits((uint32_t) (w[0] >> 32) & 0x3FFF, 14) >> 2) + 1;
+		uint32_t const row = r->colorWidth * 2;
+		if (bottom > top && bottom > 0) {
+			depthWritten(g, r->zAddr + (uint32_t) (top > 0 ? top : 0) * row, r->zAddr + (uint32_t) bottom * row);
+		}
+		return;
+	}
 	g->depthImage = true, g->fastValid = false;
 	for (int i = 0; i < count; ++i) {
 		struct GlrCorners at = q[i];
@@ -2052,6 +2175,75 @@ static bool colorAt(const struct Glr* g, uint32_t addr) {
 	return false;
 }
 
+// The depth words the GPU drew into RDRAM's depth image, rows 0 to rows - 1, for the RDP's own drawing
+// to compare with: a decal into an 8-bit image (a 2000 3D platformer draws its hero's shadow so, onto
+// the ground's depth) found only the cleared depth there. Once, until the GPU draws depth again.
+static void depthToRdram(struct N64* n, struct Glr* g, int rows) {
+	if (g->zBack || !g->zWidth || !g->depth) {
+		return;
+	}
+	// The depth words are at the native scale already; the GPU's own depth is read at the middle of each
+	// pixel's block.
+	int const k = g->depthWords ? 1 : scaleFor(g, g->zWidth), w = (int) g->zWidth;
+	rows = rows < g->zRows ? rows : g->zRows;
+	rows = rows < g->depthRows / k ? rows : g->depthRows / k;
+	if ((uint32_t) (w * k) > g->depthWidth || rows <= 0 || (g->depthWords && !g->words)) {
+		return;
+	}
+	flushBatch(n, g);
+	endPass(g);
+	GfxDevice* const d = g->device;
+	GfxTexture* source = g->words;
+	if (!g->depthWords) {
+		if (!g->depthRead) {
+			return;
+		}
+		if (!g->zCopy || g->zCopyWidth < (int) g->depthWidth || g->zCopyHeight < g->depthRows) {
+			gfxDestroyTexture(d, g->zCopy);
+			g->zCopyWidth = (int) g->depthWidth, g->zCopyHeight = g->depthRows;
+			g->zCopy = gfxCreateTexture(d, &(struct GfxTextureInfo) { g->zCopyWidth, g->zCopyHeight, GFX_FORMAT_DEPTH_STENCIL,
+			                                                          GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED, 1 });
+		}
+		if (!g->zRead || g->zReadWidth < w || g->zReadHeight < rows) {
+			gfxDestroyTexture(d, g->zRead);
+			g->zReadWidth = w > g->zReadWidth ? w : g->zReadWidth, g->zReadHeight = rows > g->zReadHeight ? rows : g->zReadHeight;
+			g->zRead = gfxCreateTexture(d, &(struct GfxTextureInfo) { g->zReadWidth, g->zReadHeight, GFX_FORMAT_R32UI, GFX_TEXTURE_TARGET, 1 });
+		}
+		if (!g->zCopy || !g->zRead) {
+			return;
+		}
+		gfxCopyTexture(d, g->zCopy, 0, 0, g->depth, 0, 0, w * k, rows * k);
+		struct GfxPass const pass = { .colors = { { g->zRead, GFX_DISCARD, false, { 0 } } } };
+		gfxBeginPass(d, &pass);
+		struct GfxState s = { 0 };
+		gfxUse(d, g->depthRead, &s);
+		gfxBindTexture(d, 0, g->zCopy, (struct GfxSampler) { 0 });
+		int const params[4] = { 0, 0, k, 0 };
+		gfxConstants(d, params, sizeof params);
+		gfxScissor(d, 0, 0, w, rows);
+		gfxDraw(d, 3, 0);
+		gfxEndPass(d);
+		source = g->zRead;
+	}
+	size_t const size = (size_t) w * (size_t) rows * 4;
+	GfxReadback* back = readbackOf(g, size);
+	if (!back) {
+		return;
+	}
+	gfxReadTexture(d, back, source, 0, 0, w, rows);
+	const uint32_t* words = gfxReadbackWait(d, back);
+	if (!words) {
+		return;
+	}
+	for (size_t i = 0; i < (size_t) w * (size_t) rows; ++i) {
+		uint32_t const a = (g->zAddr + (uint32_t) i * 2) & (RDRAM_SIZE - 2);
+		uint32_t const v = g->depthWords ? words[i] : rdpDepthCompress((int) words[i]);
+		n->rdram[a] = (uint8_t) (v >> 8), n->rdram[a + 1] = (uint8_t) v;
+		n->hidden[a >> 1] = (uint8_t) ((n->hidden[a >> 1] & ~3u) | ((v >> 16) & 3));
+	}
+	g->zBack = true;
+}
+
 static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 	struct Glr* g = n->glr;
 	use(g);
@@ -2065,6 +2257,15 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 	}
 	memset(g->edge, 0, sizeof g->edge);
 	g->edge[7] = blendShift(r, g->lastDz) << 17;
+	// The depth draw.frag works out with the depth words: a triangle's own, or the primitive's depth with
+	// no steps for rectangles and when the primitive's depth is chosen.
+	g->dz = r->zPrim ? r->primDz : g->lastDz;
+	memset(g->depthAt, 0, sizeof g->depthAt);
+	if (r->zPrim || op < 0x08 || op > 0x0F) {
+		g->depthAt[0] = (int32_t) ((uint32_t) r->primZ << 13);
+	} else {
+		rdpTriangleDepth(w, op, g->depthAt);
+	}
 	// A depth image no draw has used for a few fields drawn at another width (a high-resolution
 	// picture where the depth image was): a color image now, until depth is used there again.
 	if (r->colorAddr == r->zAddr && r->cycleType != 3) {
@@ -2079,6 +2280,7 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 	}
 	bool const intoDepth = isDepth(g, r->zAddr) && r->colorAddr == r->zAddr && r->colorSize == 2;
 	if (intoDepth && (op == 0x24 || op == 0x25 || (op == 0x36 && r->cycleType != 3))) {
+		g->zBack = false;
 		depthRectangle(n, g, r, w, op);
 		return;
 	}
@@ -2092,11 +2294,13 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 		return;
 	}
 	if (op >= 0x08 && op <= 0x0F && intoDepth) {
+		g->zBack = false;
 		struct GlrCorners raw[4];
 		depthTriangle(n, g, r, w, op, q ? q : raw, q ? 1 : rawCorners(r, w, op, raw));
 		return;
 	}
 	if (q && r->colorSize != 1) {
+		g->zBack = false;
 		triangle(n, g, r, q);
 		return;
 	}
@@ -2108,10 +2312,18 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 		if (n->rdpPending) {
 			glrSyncRange(n, lo, len);
 		}
+		bool const decal = r->zCompare && r->cycleType < 2 && r->zAddr == g->zAddr;
+		if (decal && g->depthBack == DEPTH_BACK_EXACT) {
+			depthToRdram(n, g, (int) ((r->scissorY1 + 3) >> 2));
+		}
+		bool const untested = decal && g->depthBack == DEPTH_BACK_FAST;
+		r->zCompare = r->zCompare && !untested;
 		rdpDrawSoftware(n, r, w, op);
+		r->zCompare = r->zCompare || untested;
 		forgetRows(g, lo, len, NULL);
 		return;
 	}
+	g->zBack = false;
 	if (op >= 0x08 && op <= 0x0F) {
 		struct GlrCorners raw[4];
 		int const count = rawCorners(r, w, op, raw);
@@ -2146,8 +2358,12 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 			// With no depth yet there's nothing to clear, since a new one starts at the far plane.
 			// Otherwise the clear happens as the next pass over it begins.
 			g->depthClear = g->depth != NULL;
-			// And in RDRAM, for the triangles the RDP draws.
+			// And in RDRAM, for the triangles the RDP draws. The depth words take the fill from there.
 			rdpDrawSoftware(n, r, w, op);
+			if (g->depthWords) {
+				uint32_t const row = r->colorWidth * 2;
+				depthWritten(g, r->zAddr + (uint32_t) (y0 >> 2) * row, r->zAddr + (uint32_t) ((y1 >> 2) + 1) * row);
+			}
 			return;
 		}
 		// A fill taller than a target (several images at once), or one whose pixels aren't all the same
@@ -2708,10 +2924,21 @@ struct Glr* glrCreate(struct N64* n) {
 	// The coverage model is on by default at the native scale, where it matches the RDP exactly. At
 	// larger scales it is the RDP's coverage as if it drew at that scale, and Adreno takes much longer
 	// for a 1998 action adventure's pictures. Even at native it slows that game down on Adreno, more on
-	// GL than on Vulkan. Fastest leaves it off. N64_GL_COVERAGE (the core's Edge Coverage option) set to 1
+	// GL than on Vulkan. Turbo leaves it off. N64_GL_COVERAGE (the core's Edge Coverage option) set to 1
 	// turns it on at any scale, and 0 turns it off.
 	const char* coverage = settingOf(n, "N64_GL_COVERAGE");
 	g->cover = g->fetch && (coverage && *coverage ? *coverage != '0' : g->scale == 1 && !n->fle);
+	// At the native scale the coverage model tests depth the RDP's way, against the depth image's own words
+	// (N64_GL_DEPTH_WORDS=0 uses the GPU's depth instead).
+	const char* words = settingOf(n, "N64_GL_DEPTH_WORDS");
+	g->depthWords = g->cover && g->scale == 1 && !(words && *words == '0');
+	// The RDP's decals into 8-bit images (a 2000 3D platformer's shadows) and the GPU's depth: by default
+	// they're drawn without a depth test, which can spill a shadow past an edge. N64_GL_DEPTH_BACK (the
+	// core's Decal Depth option) 1 copies the GPU's depth back to RDRAM first (depthToRdram), which is
+	// exact but has the CPU wait for the GPU's drawing so far (a fifth of a 2000 3D platformer's speed on
+	// an Adreno 740), and 0 leaves RDRAM's depth as it is.
+	const char* back = settingOf(n, "N64_GL_DEPTH_BACK");
+	g->depthBack = back && *back == '0' ? DEPTH_BACK_OFF : back && *back == '1' ? DEPTH_BACK_EXACT : DEPTH_BACK_FAST;
 	const char* msaa = settingOf(n, "N64_GL_MSAA");
 	if (msaa && atoi(msaa) > 1) {
 		fprintf(stderr, "GPU renderer: no multisampling yet (N64_GL_MSAA)\n");
@@ -2731,20 +2958,23 @@ struct Glr* glrCreate(struct N64* n) {
 	}
 	// The combiner built four ways (with and without DEPTH and FETCH), the passes over a target, the
 	// coverage mark and the depth upload from RDRAM.
-	static const struct GfxCode draws[4] = { GFX_CODE(draw_frag), GFX_CODE(depth_draw_frag), GFX_CODE(fetch_draw_frag), GFX_CODE(fetch_depth_draw_frag) };
-	static const char* const names[4] = { "draw", "draw (depth)", "draw (fetch)", "draw (fetch, depth)" };
+	static const struct GfxCode draws[5] = { GFX_CODE(draw_frag), GFX_CODE(depth_draw_frag), GFX_CODE(fetch_draw_frag), GFX_CODE(fetch_depth_draw_frag),
+		                                     GFX_CODE(fetch_words_draw_frag) };
+	static const char* const names[5] = { "draw", "draw (depth)", "draw (fetch)", "draw (fetch, depth)", "draw (fetch, depth words)" };
 	struct GfxProgramInfo info = { .vertex = GFX_CODE(draw_vert), .constantBytes = 32, .specs = 6 };
 	for (int l = 0; l < LEVELS; ++l) {
 		info.bindings[l] = GFX_BIND_TEXTURE;
 	}
 	info.bindings[BIND_UNIFORMS] = GFX_BIND_UNIFORM;
 	bool made = true;
-	for (int i = 0; i < 4; ++i) {
-		if ((i & 2) && !g->fetch) {
+	for (int i = 0; i < 5; ++i) {
+		bool const fetches = (i & 2) || i == 4;
+		if ((fetches && !g->fetch) || (i == 4 && !g->depthWords)) {
 			continue;
 		}
 		info.fragment = draws[i];
-		info.bindings[BIND_TARGET] = i & 2 ? GFX_BIND_TARGET : GFX_BIND_NONE;
+		info.bindings[BIND_TARGET] = fetches ? GFX_BIND_TARGET : GFX_BIND_NONE;
+		info.bindings[BIND_WORDS] = i == 4 ? GFX_BIND_TARGET : GFX_BIND_NONE;
 		info.name = names[i];
 		made = (g->draw[i] = gfxCreateProgram(d, &info)) && made;
 	}
@@ -2755,19 +2985,23 @@ struct Glr* glrCreate(struct N64* n) {
 	                                                         .constantBytes = 16, .specs = 1, .name = "mark" });
 	g->depthProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .vertex = GFX_CODE(blit_vert), .fragment = GFX_CODE(depth_frag),
 	                                                                 .bindings = { GFX_BIND_TEXTURE }, .constantBytes = 16, .name = "depth" });
+	// Without it the RDP's decals into 8-bit images go without the GPU's depth.
+	g->depthRead = gfxCreateProgram(d, &(struct GfxProgramInfo) { .vertex = GFX_CODE(blit_vert), .fragment = GFX_CODE(depthread_frag),
+	                                                              .bindings = { GFX_BIND_TEXTURE }, .constantBytes = 16, .name = "depth read" });
 	if (!made || !g->blit || !g->mark || !g->depthProgram || (g->scale > 1 && !g->native)) {
 		fprintf(stderr, "GPU renderer unavailable (%s), using the RDP\n", gfxError(d));
 		glrDestroy(g);
 		n->rdpGl = false;
 		return NULL;
 	}
-	fprintf(stderr, "GPU renderer on %s%s%s\n", caps->renderer, g->fetch ? " (blending in the shader)" : "", g->cover ? " (coverage)" : "");
+	fprintf(stderr, "GPU renderer on %s%s%s%s\n", caps->renderer, g->fetch ? " (blending in the shader)" : "", g->cover ? " (coverage)" : "",
+	        g->depthWords ? " (depth words)" : "");
 	// Make the pipeline for the program for any key first, in the background.
 	struct GfxState any = { 0 };
 	vertexState(&any);
-	any.depthTest = any.depthWrite = true, any.depthCompare = GFX_LESS_EQUAL;
+	any.depthTest = any.depthWrite = !g->depthWords, any.depthCompare = GFX_LESS_EQUAL;
 	any.specs[5] = g->variant | 1;
-	gfxPrepare(d, drawProgram(g, 0, true), &any, &targetLayout);
+	gfxPrepare(d, drawProgram(g, 0, true), &any, layoutOf(g));
 	// The programs the game used before, made now rather than at the draws that first need them.
 	const char* precompile = settingOf(n, "N64_GL_PRECOMPILE");
 	bool const preload = !(precompile && *precompile == '0'), stepped = precompile && *precompile == '2';
@@ -2878,16 +3112,20 @@ void glrDestroy(struct Glr* g) {
 			gfxDestroyTexture(d, g->textures[i].texture);
 		}
 		gfxDestroyTexture(d, g->depth);
+		gfxDestroyTexture(d, g->words);
 		gfxDestroyTexture(d, g->native);
 		gfxDestroyTexture(d, g->gammaTexture);
 		gfxDestroyTexture(d, g->zTexture);
+		gfxDestroyTexture(d, g->zCopy);
+		gfxDestroyTexture(d, g->zRead);
 		gfxDestroyReadback(d, g->readback);
-		for (int i = 0; i < 4; ++i) {
+		for (int i = 0; i < 5; ++i) {
 			gfxDestroyProgram(d, g->draw[i]);
 		}
 		gfxDestroyProgram(d, g->blit);
 		gfxDestroyProgram(d, g->mark);
 		gfxDestroyProgram(d, g->depthProgram);
+		gfxDestroyProgram(d, g->depthRead);
 		if (g->host.drop) {
 			g->host.drop(g->host.user, d);
 		}

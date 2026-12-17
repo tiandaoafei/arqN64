@@ -23,7 +23,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
 	endif()
 	set(JIT_SOURCES src/jit/x64/backend.c src/rsp_jit.c src/rsp_jit/x64/backend.c)
 	add_compile_definitions(N64_HAS_JIT)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND EXISTS ${CMAKE_SOURCE_DIR}/src/jit/a64/backend.c)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/jit/a64/backend.c)
 	if(ARQ_N64_TUNE)
 		add_compile_options(-march=armv8-a -mtune=cortex-a55)
 	endif()
@@ -57,15 +57,16 @@ target_link_libraries(n64 arqulators-emit arqulators-common m Threads::Threads $
 enable_language(CXX)
 include(arqulators/cmake/gfx.cmake)
 arqulators_gfx()
-arqulators_spirv(n64 src/shaders/draw.vert src/shaders/draw.frag src/shaders/blit.vert src/shaders/blit.frag src/shaders/depth.frag)
+arqulators_spirv(n64 src/shaders/draw.vert src/shaders/draw.frag src/shaders/blit.vert src/shaders/blit.frag src/shaders/depth.frag src/shaders/depthread.frag)
 # Compute shaders for the GPU RDP (rdp.c) and the GPU VI (n64.c).
 arqulators_spirv(n64 src/shaders/rdp.comp src/shaders/vi.comp src/shaders/gather.comp src/shaders/apply.comp src/shaders/hifill.comp)
 # More draw.frag variants: one that writes the primitive's depth (DEPTH), one that reads the image where
-# it draws (FETCH), and one that does both.
+# it draws (FETCH), one that does both, and one that reads the image and the depth words (WORDS).
 arqulators_spirv(n64 src/shaders/draw.frag DEFINES DEPTH PREFIX depth_)
 arqulators_spirv(n64 src/shaders/draw.vert DEFINES MARK PREFIX mark_)
 arqulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH PREFIX fetch_)
 arqulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH DEPTH PREFIX fetch_depth_)
+arqulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH WORDS PREFIX fetch_words_)
 # A GPU RDP variant that reads and writes RDRAM and TMEM a byte or halfword at a time (8- and 16-bit
 # storage). Vulkan only.
 arqulators_spirv(n64 src/shaders/rdp.comp DEFINES SMALL_STORAGE PREFIX small_ VULKAN 1.1)
@@ -109,4 +110,6 @@ if(ARQ_N64_APP)
 	arqulators_app(arq_n64-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
 		SOURCES libretro/libretro.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ZLIB::ZLIB ${APP_VULKAN_ARGS})
 	add_dependencies(arq_n64-app arq_n64-paks-font)
+	# The core's options as the app has them: its Video Driver picks Vulkan or GL for the renderer.
+	target_compile_definitions(arq_n64-app PRIVATE ARQ_N64_STANDALONE)
 endif()
